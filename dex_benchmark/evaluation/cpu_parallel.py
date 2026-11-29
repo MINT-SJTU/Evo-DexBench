@@ -414,8 +414,8 @@ class ReconfigurableCPUSemanticEnv(gym.Env):
             "generalization_sample_index",
         }
         reset_only = (
-            old_axis in (None, "spatial")
-            and new_axis in (None, "spatial")
+            old_axis in (None, "spatial", "camera", "lighting")
+            and new_axis in (None, "spatial", "camera", "lighting")
             and all(
                 self._env_kwargs.get(key) == requested.get(key)
                 for key in non_generalization_keys

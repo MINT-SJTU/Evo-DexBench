@@ -39,10 +39,12 @@ from dex_benchmark.sim.scenes.layouts import (
     pose_spec_to_sapien_pose,
 )
 from dex_benchmark.sim.rendering import (
+    LoadedSubSceneLighting,
     load_layout_lighting,
     load_layout_lighting_batch,
     rectangular_aperture_camera_shader_config,
     rectangular_aperture_viewer_shader_config,
+    update_layout_lighting_batch,
 )
 from dex_benchmark.sim.envs.spaces import ControlMode
 from dex_benchmark.sim.generalization import (
@@ -1001,10 +1003,16 @@ class DexVLABenchBaseEnv(ManiSkillBaseEnv):
 
         new_axis = self._parse_generalization_axis(axis)
         old_axis = self._generalization_axis
-        allowed = {None, GeneralizationAxis.SPATIAL}
+        allowed = {
+            None,
+            GeneralizationAxis.SPATIAL,
+            GeneralizationAxis.CAMERA,
+            GeneralizationAxis.LIGHTING,
+        }
         if old_axis not in allowed or new_axis not in allowed:
             raise ValueError(
-                "Only nominal/spatial generalization can be changed without rebuilding."
+                "Only nominal/spatial/camera/lighting generalization can be changed "
+                "without rebuilding."
             )
         self._generalization_profile = self._parse_generalization_profile(profile)
         self._generalization_axis = new_axis
@@ -1020,6 +1028,70 @@ class DexVLABenchBaseEnv(ManiSkillBaseEnv):
         self._generalization_context = self._make_generalization_context(
             num_envs=self.num_envs
         )
+        if old_axis is GeneralizationAxis.CAMERA or new_axis is GeneralizationAxis.CAMERA:
+            self._apply_in_place_camera_generalization()
+        if (
+            old_axis is GeneralizationAxis.LIGHTING
+            or new_axis is GeneralizationAxis.LIGHTING
+        ):
+            self._apply_in_place_lighting_generalization()
+
+    def _apply_in_place_camera_generalization(self) -> None:
+        """Update scene camera poses and FOV in-place without rebuilding SAPIEN."""
+
+        from mani_skill.utils.structs.pose import Pose
+
+        sensors = getattr(self.scene, "sensors", None) or {}
+        camera_rig = self.current_camera_rig_spec()
+        views = (
+            ("context_camera", camera_rig.context_view),
+            ("interaction_camera", camera_rig.interaction_view),
+        )
+        for uid, view_spec in views:
+            sensor = sensors.get(uid)
+            if sensor is None or (Camera is not None and not isinstance(sensor, Camera)):
+                continue
+            camera_cfg = self._camera_config_from_view(view_spec)
+            pose = Pose.create(camera_cfg.pose)
+            fov = camera_cfg.fov
+            render_camera = sensor.camera
+            render_cameras = render_camera._render_cameras
+            for env_index, cam_obj in enumerate(render_cameras):
+                fovy = fov if isinstance(fov, (int, float)) else fov[env_index]
+                cam_obj.set_fovy(float(fovy), compute_x=True)
+                cam_obj.local_pose = pose.sp if len(pose) == 1 else pose[env_index].sp
+            render_camera._cached_model_matrix = None
+            render_camera._cached_extrinsic_matrix = None
+            render_camera._cached_intrinsic_matrix = None
+            render_camera._cached_local_pose = None
+            sensor.config.pose = camera_cfg.pose
+            sensor.config.fov = camera_cfg.fov
+
+    def _apply_in_place_lighting_generalization(self) -> None:
+        """Update ambient and layout light colors in-place without rebuilding SAPIEN."""
+
+        lighting_spec = self.require_current_layout_spec().lighting
+        if lighting_spec is None:
+            raise RuntimeError(
+                f"Layout {self.current_layout_id_value!r} does not declare nominal "
+                "lighting. Every benchmark layout must define a LayoutLightingSpec."
+            )
+        loaded_lights: tuple[LoadedSubSceneLighting, ...] | None = getattr(
+            self, "_loaded_layout_lights", None
+        )
+        if loaded_lights is None:
+            raise RuntimeError(
+                "In-place lighting update requires per-sub-scene light handles."
+            )
+        if getattr(self, "_generalization_axis", None) is GeneralizationAxis.LIGHTING:
+            samples = self._generalization_values(
+                LIGHTING_PARAMETER_NAMES,
+                cache_name="_lighting_generalization_values",
+            )
+            specs = lighting_values(lighting_spec, samples)
+        else:
+            specs = tuple(lighting_spec for _ in range(self.num_envs))
+        update_layout_lighting_batch(self.scene, loaded_lights, specs)
 
     def _validate_generalization_state(self) -> None:
         if self._generalization_context is None:
@@ -2378,12 +2450,12 @@ class DexVLABenchBaseEnv(ManiSkillBaseEnv):
                 LIGHTING_PARAMETER_NAMES,
                 cache_name="_lighting_generalization_values",
             )
-            load_layout_lighting_batch(
+            self._loaded_layout_lights = load_layout_lighting_batch(
                 self.scene,
                 lighting_values(lighting_spec, samples),
             )
             return
-        load_layout_lighting(self.scene, lighting_spec)
+        self._loaded_layout_lights = load_layout_lighting(self.scene, lighting_spec)
 
     @property
     def _default_sensor_configs(self) -> list[CameraConfig]:
