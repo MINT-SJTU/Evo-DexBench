@@ -125,24 +125,20 @@ class _SceneCpuContactCache:
         self._scanned = False
         self._contacts: list[Any] | None = None
         self._consumed_by: set[int] = set()
-        self._live_managers: tuple[TactileQueryManager, ...] = ()
+        self._hit_buffers: tuple[tuple[list[Any], list[Any]], ...] = ()
         self._tactile_single: dict[
             Any,
-            tuple[TactileQueryManager, int, int, frozenset[Any], list[Any]],
+            tuple[int, int, int, frozenset[Any], list[Any]],
         ] = {}
         self._tactile_multi: dict[
             Any,
-            list[
-                tuple[
-                    TactileQueryManager, int, int, frozenset[Any], list[Any]
-                ]
-            ],
+            list[tuple[int, int, int, frozenset[Any], list[Any]]],
         ] = {}
         self._pair_routes: dict[
             tuple[Any, Any],
             list[
                 tuple[
-                    TactileQueryManager,
+                    list[Any],
                     tuple[object, ...],
                     int,
                     int,
@@ -184,25 +180,24 @@ class _SceneCpuContactCache:
                 live_refs.append(ref)
                 live_managers.append(manager)
         self._managers = live_refs
-        self._live_managers = tuple(live_managers)
+        self._hit_buffers = tuple(
+            (manager._scene_tactile_hits, manager._scene_pair_hits)
+            for manager in live_managers
+        )
 
         tactile_single: dict[
             Any,
-            tuple[TactileQueryManager, int, int, frozenset[Any], list[Any]],
+            tuple[int, int, int, frozenset[Any], list[Any]],
         ] = {}
         tactile_multi: dict[
             Any,
-            list[
-                tuple[
-                    TactileQueryManager, int, int, frozenset[Any], list[Any]
-                ]
-            ],
+            list[tuple[int, int, int, frozenset[Any], list[Any]]],
         ] = {}
         pair_routes: dict[
             tuple[Any, Any],
             list[
                 tuple[
-                    TactileQueryManager,
+                    list[Any],
                     tuple[object, ...],
                     int,
                     int,
@@ -214,11 +209,13 @@ class _SceneCpuContactCache:
         pair_bodies: set[Any] = set()
 
         for manager in live_managers:
+            manager_id = id(manager)
             robot_bodies = manager._robot_bodies
             tactile_hits = manager._scene_tactile_hits
+            pair_hits = manager._scene_pair_hits
             for body, (env_index, parent_index) in manager._parent_bodies.items():
                 entry = (
-                    manager,
+                    manager_id,
                     env_index,
                     parent_index,
                     robot_bodies,
@@ -236,7 +233,7 @@ class _SceneCpuContactCache:
                 for sig, env_index, first_link, second_link, direction in routes:
                     bucket.append(
                         (
-                            manager,
+                            pair_hits,
                             sig,
                             env_index,
                             first_link,
@@ -264,9 +261,9 @@ class _SceneCpuContactCache:
         if self._routes_dirty:
             self._rebuild_routes()
 
-        for manager in self._live_managers:
-            manager._scene_tactile_hits.clear()
-            manager._scene_pair_hits.clear()
+        for tactile_hits, pair_hits in self._hit_buffers:
+            tactile_hits.clear()
+            pair_hits.clear()
 
         fetch_started_s = time.perf_counter()
         contacts = self.get_contacts(scene)
@@ -287,7 +284,7 @@ class _SceneCpuContactCache:
                     e0[4].append((contact, e0[1], e0[2], b1, 1.0))
                 e1 = get_single(b1)
                 if e1 is not None and b0 not in e1[3]:
-                    if e0 is None or e0[0] is not e1[0]:
+                    if e0 is None or e0[0] != e1[0]:
                         e1[4].append((contact, e1[1], e1[2], b0, -1.0))
         else:
             get_multi = tactile_multi.get
@@ -299,37 +296,37 @@ class _SceneCpuContactCache:
                 if e0 is not None:
                     if b1 not in e0[3]:
                         e0[4].append((contact, e0[1], e0[2], b1, 1.0))
-                        matched_mgrs = {id(e0[0])}
+                        matched_mgrs = {e0[0]}
                 elif has_multi:
                     entries0 = get_multi(b0)
                     if entries0 is not None:
-                        for mgr, env_i, par_i, rob, hits in entries0:
+                        for mgr_id, env_i, par_i, rob, hits in entries0:
                             if b1 not in rob:
                                 hits.append((contact, env_i, par_i, b1, 1.0))
                                 if matched_mgrs is None:
-                                    matched_mgrs = {id(mgr)}
+                                    matched_mgrs = {mgr_id}
                                 else:
-                                    matched_mgrs.add(id(mgr))
+                                    matched_mgrs.add(mgr_id)
                 e1 = get_single(b1)
                 if e1 is not None:
                     if b0 not in e1[3] and (
-                        matched_mgrs is None or id(e1[0]) not in matched_mgrs
+                        matched_mgrs is None or e1[0] not in matched_mgrs
                     ):
                         e1[4].append((contact, e1[1], e1[2], b0, -1.0))
                 elif has_multi:
                     entries1 = get_multi(b1)
                     if entries1 is not None:
-                        for mgr, env_i, par_i, rob, hits in entries1:
+                        for mgr_id, env_i, par_i, rob, hits in entries1:
                             if b0 not in rob and (
                                 matched_mgrs is None
-                                or id(mgr) not in matched_mgrs
+                                or mgr_id not in matched_mgrs
                             ):
                                 hits.append((contact, env_i, par_i, b0, -1.0))
                 if has_pairs and b0 in pair_bodies:
                     routes = get_pair((b0, b1))
                     if routes is not None:
-                        for mgr, sig, env_i, fl, sl, direction in routes:
-                            mgr._scene_pair_hits.append(
+                        for pair_hits, sig, env_i, fl, sl, direction in routes:
+                            pair_hits.append(
                                 (contact, sig, env_i, fl, sl, direction)
                             )
 
@@ -338,20 +335,26 @@ class _SceneCpuContactCache:
         return contacts, fetch_elapsed_s
 
 
-_SCENE_CPU_CONTACT_CACHES: weakref.WeakKeyDictionary[
-    Any, _SceneCpuContactCache
-] = weakref.WeakKeyDictionary()
+_SCENE_CPU_CONTACT_CACHE_ATTR = "_evodex_cpu_contact_cache"
 
 
 def _get_scene_cpu_contact_cache(scene: Any) -> _SceneCpuContactCache:
-    try:
-        cache = _SCENE_CPU_CONTACT_CACHES.get(scene)
-        if cache is None:
-            cache = _SceneCpuContactCache()
-            _SCENE_CPU_CONTACT_CACHES[scene] = cache
+    """Attach the shared CPU contact cache directly to ``scene``.
+
+    Storing the cache on ``scene`` (with no module-global dictionary and no
+    strong back-references from the cache to ``TactileQueryManager``) ensures
+    rebuilt or closed scenes are freed immediately by reference counting.
+    """
+
+    cache = getattr(scene, _SCENE_CPU_CONTACT_CACHE_ATTR, None)
+    if isinstance(cache, _SceneCpuContactCache):
         return cache
-    except TypeError:
-        return _SceneCpuContactCache()
+    cache = _SceneCpuContactCache()
+    try:
+        setattr(scene, _SCENE_CPU_CONTACT_CACHE_ATTR, cache)
+    except (AttributeError, TypeError):
+        return cache
+    return cache
 
 
 @dataclass
