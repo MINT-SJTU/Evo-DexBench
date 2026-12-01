@@ -127,6 +127,26 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--render-mode",
+        choices=("native", "central"),
+        default="native",
+        help=(
+            "Per-worker SAPIEN rendering ('native', default) or a shared per-GPU "
+            "Vulkan render service ('central') that eliminates per-env VRAM "
+            "duplication with bit-identical RGB frames."
+        ),
+    )
+    parser.add_argument(
+        "--render-service",
+        type=Path,
+        default=None,
+        help=(
+            "Unix socket path of an already-running "
+            "`python -m dex_benchmark.evaluation.central_render` service "
+            "(implies --render-mode central)."
+        ),
+    )
+    parser.add_argument(
         "--log", type=Path,
         help="new result file; defaults to a unique path under log/evaluations",
     )
@@ -159,6 +179,8 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--max-steps must be positive when provided.")
     if args.worker_timeout <= 0:
         parser.error("--worker-timeout must be positive.")
+    render_service = args.render_service.expanduser() if args.render_service is not None else None
+    render_mode = "central" if render_service is not None else args.render_mode
 
     settings = load_builtin_task(args.task_id)
     max_steps = settings.max_steps if args.max_steps is None else args.max_steps
@@ -247,6 +269,7 @@ def main(argv: list[str] | None = None) -> None:
             env_kwargs=_redact_secrets(base_env_kwargs),
             observation_capture=observation_capture,
             action_bounds_policy=action_bounds_policy,
+            render_mode=render_mode,
         )
         env = CPUParallelEnv(
             task_id=args.task_id,
@@ -254,6 +277,8 @@ def main(argv: list[str] | None = None) -> None:
             num_envs=num_envs,
             action_bounds_policy=action_bounds_policy,
             worker_timeout=args.worker_timeout,
+            render_mode=render_mode,
+            render_service=render_service,
         )
         policy = create_centralized_policy_controller(
             args.policy, policy_kwargs, num_envs=num_envs
