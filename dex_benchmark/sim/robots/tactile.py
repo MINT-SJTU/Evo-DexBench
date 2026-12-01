@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import time
 from typing import Any
+import weakref
 
 import numpy as np
 import torch
@@ -95,6 +96,7 @@ class _CpuObjectQuery:
     target_count: int
     target_group_slices: tuple[tuple[str, slice], ...]
     target_entities: dict[Any, tuple[int, int]]
+    target_bodies: dict[Any, tuple[int, int]]
     world_impulses: np.ndarray | None = None
 
 
@@ -105,6 +107,254 @@ class _CpuPairQuery:
     first_entities: dict[Any, tuple[int, int]]
     second_entities: dict[Any, tuple[int, int]]
     pair_impulses: np.ndarray | None = None
+
+
+class _SceneCpuContactCache:
+    """Share one CPU ``px.get_contacts()`` fetch and body-keyed scan per scene.
+
+    Bimanual tasks attach two ``TactileQueryManager`` instances to the same
+    CPU PhysX scene. Scanning ``contact.bodies`` directly once per physics
+    step avoids duplicate C++ contact extraction, repeated ``.entity`` wrapper
+    lookups across hundreds of unrelated scene contacts, and redundant scans
+    of empty pairwise-route tables.
+    """
+
+    def __init__(self) -> None:
+        self._managers: list[weakref.ref[TactileQueryManager]] = []
+        self._routes_dirty = True
+        self._scanned = False
+        self._contacts: list[Any] | None = None
+        self._consumed_by: set[int] = set()
+        self._hit_buffers: tuple[tuple[list[Any], list[Any]], ...] = ()
+        self._tactile_single: dict[
+            Any,
+            tuple[int, int, int, frozenset[Any], list[Any]],
+        ] = {}
+        self._tactile_multi: dict[
+            Any,
+            list[tuple[int, int, int, frozenset[Any], list[Any]]],
+        ] = {}
+        self._pair_routes: dict[
+            tuple[Any, Any],
+            list[
+                tuple[
+                    list[Any],
+                    tuple[object, ...],
+                    int,
+                    int,
+                    int,
+                    float,
+                ]
+            ],
+        ] = {}
+        self._pair_bodies: frozenset[Any] = frozenset()
+
+    def register(self, manager: TactileQueryManager) -> None:
+        self._managers.append(weakref.ref(manager))
+        self.mark_routes_dirty()
+
+    def mark_routes_dirty(self) -> None:
+        self._routes_dirty = True
+        self._scanned = False
+        self._consumed_by.clear()
+
+    def invalidate(self, *, shared_step_manager_id: int | None = None) -> None:
+        if shared_step_manager_id is not None:
+            if not self._scanned or shared_step_manager_id not in self._consumed_by:
+                return
+        self._contacts = None
+        self._scanned = False
+        self._consumed_by.clear()
+
+    def get_contacts(self, scene: Any) -> list[Any]:
+        if self._contacts is None:
+            self._contacts = list(scene.px.get_contacts())
+        return self._contacts
+
+    def _rebuild_routes(self) -> None:
+        live_refs: list[weakref.ref[TactileQueryManager]] = []
+        live_managers: list[TactileQueryManager] = []
+        for ref in self._managers:
+            manager = ref()
+            if manager is not None:
+                live_refs.append(ref)
+                live_managers.append(manager)
+        self._managers = live_refs
+        self._hit_buffers = tuple(
+            (manager._scene_tactile_hits, manager._scene_pair_hits)
+            for manager in live_managers
+        )
+
+        tactile_single: dict[
+            Any,
+            tuple[int, int, int, frozenset[Any], list[Any]],
+        ] = {}
+        tactile_multi: dict[
+            Any,
+            list[tuple[int, int, int, frozenset[Any], list[Any]]],
+        ] = {}
+        pair_routes: dict[
+            tuple[Any, Any],
+            list[
+                tuple[
+                    list[Any],
+                    tuple[object, ...],
+                    int,
+                    int,
+                    int,
+                    float,
+                ]
+            ],
+        ] = {}
+        pair_bodies: set[Any] = set()
+
+        for manager in live_managers:
+            manager_id = id(manager)
+            robot_bodies = manager._robot_bodies
+            tactile_hits = manager._scene_tactile_hits
+            pair_hits = manager._scene_pair_hits
+            for body, (env_index, parent_index) in manager._parent_bodies.items():
+                entry = (
+                    manager_id,
+                    env_index,
+                    parent_index,
+                    robot_bodies,
+                    tactile_hits,
+                )
+                if body in tactile_multi:
+                    tactile_multi[body].append(entry)
+                elif body in tactile_single:
+                    tactile_multi[body] = [tactile_single.pop(body), entry]
+                else:
+                    tactile_single[body] = entry
+            for (b0, b1), routes in manager._cpu_pair_body_routes.items():
+                pair_bodies.add(b0)
+                bucket = pair_routes.setdefault((b0, b1), [])
+                for sig, env_index, first_link, second_link, direction in routes:
+                    bucket.append(
+                        (
+                            pair_hits,
+                            sig,
+                            env_index,
+                            first_link,
+                            second_link,
+                            direction,
+                        )
+                    )
+
+        self._tactile_single = tactile_single
+        self._tactile_multi = tactile_multi
+        self._pair_routes = pair_routes
+        self._pair_bodies = frozenset(pair_bodies)
+        self._routes_dirty = False
+
+    def ensure_scanned(
+        self,
+        scene: Any,
+        manager_id: int,
+    ) -> tuple[list[Any], float]:
+        if self._scanned and not self._routes_dirty:
+            self._consumed_by.add(manager_id)
+            assert self._contacts is not None
+            return self._contacts, 0.0
+
+        if self._routes_dirty:
+            self._rebuild_routes()
+
+        for tactile_hits, pair_hits in self._hit_buffers:
+            tactile_hits.clear()
+            pair_hits.clear()
+
+        fetch_started_s = time.perf_counter()
+        contacts = self.get_contacts(scene)
+        fetch_elapsed_s = time.perf_counter() - fetch_started_s
+
+        get_single = self._tactile_single.get
+        tactile_multi = self._tactile_multi
+        has_multi = bool(tactile_multi)
+        pair_routes = self._pair_routes
+        pair_bodies = self._pair_bodies
+        has_pairs = bool(pair_routes)
+
+        if not has_multi and not has_pairs:
+            for contact in contacts:
+                b0, b1 = contact.bodies
+                e0 = get_single(b0)
+                if e0 is not None and b1 not in e0[3]:
+                    e0[4].append((contact, e0[1], e0[2], b1, 1.0))
+                e1 = get_single(b1)
+                if e1 is not None and b0 not in e1[3]:
+                    if e0 is None or e0[0] != e1[0]:
+                        e1[4].append((contact, e1[1], e1[2], b0, -1.0))
+        else:
+            get_multi = tactile_multi.get
+            get_pair = pair_routes.get
+            for contact in contacts:
+                b0, b1 = contact.bodies
+                matched_mgrs: set[int] | None = None
+                e0 = get_single(b0)
+                if e0 is not None:
+                    if b1 not in e0[3]:
+                        e0[4].append((contact, e0[1], e0[2], b1, 1.0))
+                        matched_mgrs = {e0[0]}
+                elif has_multi:
+                    entries0 = get_multi(b0)
+                    if entries0 is not None:
+                        for mgr_id, env_i, par_i, rob, hits in entries0:
+                            if b1 not in rob:
+                                hits.append((contact, env_i, par_i, b1, 1.0))
+                                if matched_mgrs is None:
+                                    matched_mgrs = {mgr_id}
+                                else:
+                                    matched_mgrs.add(mgr_id)
+                e1 = get_single(b1)
+                if e1 is not None:
+                    if b0 not in e1[3] and (
+                        matched_mgrs is None or e1[0] not in matched_mgrs
+                    ):
+                        e1[4].append((contact, e1[1], e1[2], b0, -1.0))
+                elif has_multi:
+                    entries1 = get_multi(b1)
+                    if entries1 is not None:
+                        for mgr_id, env_i, par_i, rob, hits in entries1:
+                            if b0 not in rob and (
+                                matched_mgrs is None
+                                or mgr_id not in matched_mgrs
+                            ):
+                                hits.append((contact, env_i, par_i, b0, -1.0))
+                if has_pairs and b0 in pair_bodies:
+                    routes = get_pair((b0, b1))
+                    if routes is not None:
+                        for pair_hits, sig, env_i, fl, sl, direction in routes:
+                            pair_hits.append(
+                                (contact, sig, env_i, fl, sl, direction)
+                            )
+
+        self._scanned = True
+        self._consumed_by = {manager_id}
+        return contacts, fetch_elapsed_s
+
+
+_SCENE_CPU_CONTACT_CACHE_ATTR = "_evodex_cpu_contact_cache"
+
+
+def _get_scene_cpu_contact_cache(scene: Any) -> _SceneCpuContactCache:
+    """Attach the shared CPU contact cache directly to ``scene``.
+
+    Storing the cache on ``scene`` (with no module-global dictionary and no
+    strong back-references from the cache to ``TactileQueryManager``) ensures
+    rebuilt or closed scenes are freed immediately by reference counting.
+    """
+
+    cache = getattr(scene, _SCENE_CPU_CONTACT_CACHE_ATTR, None)
+    if isinstance(cache, _SceneCpuContactCache):
+        return cache
+    cache = _SceneCpuContactCache()
+    try:
+        setattr(scene, _SCENE_CPU_CONTACT_CACHE_ATTR, cache)
+    except (AttributeError, TypeError):
+        return cache
+    return cache
 
 
 @dataclass
@@ -186,14 +436,33 @@ class TactileQueryManager:
         self._cached_world_tangent_v: torch.Tensor | None = None
         self._cached_cpu_contacts: list[Any] | None = None
         self._cpu_contact_frame_populated = False
+        self._cpu_object_frame_populated = False
         self._cpu_pair_frame_populated = False
         self._cpu_net_world_impulses: np.ndarray | None = None
         self._cpu_object_queries: dict[tuple[object, ...], _CpuObjectQuery] = {}
+        self._cpu_object_target_bodies: set[Any] = set()
+        self._cpu_target_group_cache: dict[
+            tuple[tuple[str, tuple[int, ...]], ...],
+            tuple[
+                tuple[Any, ...],
+                tuple[tuple[str, slice], ...],
+                tuple[object, ...],
+            ],
+        ] = {}
         self._cpu_pair_queries: dict[tuple[object, ...], _CpuPairQuery] = {}
         self._cpu_pair_routes: dict[
             tuple[Any, Any],
             list[tuple[tuple[object, ...], int, int, int, float]],
         ] = {}
+        self._cpu_pair_body_routes: dict[
+            tuple[Any, Any],
+            list[tuple[tuple[object, ...], int, int, int, float]],
+        ] = {}
+        self._scene_tactile_hits: list[tuple[Any, int, int, Any, float]] = []
+        self._scene_pair_hits: list[
+            tuple[Any, tuple[object, ...], int, int, int, float]
+        ] = []
+        self._scene_cpu_cache: _SceneCpuContactCache | None = None
         self._gpu_pair_queries: dict[tuple[object, ...], _GpuPairQuery] = {}
         self._body_query_builds = 0
         self._body_query_executions = 0
@@ -283,10 +552,15 @@ class TactileQueryManager:
         )
         self._parent_entities: dict[Any, tuple[int, int]] = {}
         self._robot_entities: set[Any] = set()
+        self._parent_bodies: dict[Any, tuple[int, int]] = {}
+        self._robot_bodies: frozenset[Any] = frozenset()
         if not self.scene.gpu_sim_enabled:
+            robot_bodies: set[Any] = set()
             for robot_link in self.robot_links:
                 for body in self._validated_bodies(robot_link):
                     self._robot_entities.add(body.entity)
+                    robot_bodies.add(body)
+            self._robot_bodies = frozenset(robot_bodies)
             for parent_index, parent_link in enumerate(
                 self._unique_parent_links
             ):
@@ -299,6 +573,9 @@ class TactileQueryManager:
                             "A PhysX entity cannot represent two tactile parents."
                         )
                     self._parent_entities[entity] = (env_index, parent_index)
+                    self._parent_bodies[body] = (env_index, parent_index)
+            self._scene_cpu_cache = _get_scene_cpu_contact_cache(self.scene)
+            self._scene_cpu_cache.register(self)
 
     @property
     def num_envs(self) -> int:
@@ -318,7 +595,7 @@ class TactileQueryManager:
             cache_invalidations=self._cache_invalidations,
         )
 
-    def invalidate(self) -> None:
+    def invalidate(self, *, _shared_step: bool = False) -> None:
         """Drop result tensors while retaining PhysX query handles."""
 
         self._cached_net_normal_forces = None
@@ -334,8 +611,13 @@ class TactileQueryManager:
         self._cached_world_tangent_v = None
         self._cached_cpu_contacts = None
         self._cpu_contact_frame_populated = False
+        self._cpu_object_frame_populated = False
         self._cpu_pair_frame_populated = False
         self._cpu_net_world_impulses = None
+        if self._scene_cpu_cache is not None:
+            self._scene_cpu_cache.invalidate(
+                shared_step_manager_id=id(self) if _shared_step else None
+            )
         for query in self._cpu_object_queries.values():
             query.world_impulses = None
         for query in self._cpu_pair_queries.values():
@@ -445,7 +727,7 @@ class TactileQueryManager:
 
         # Each PhysX step produces a new contact state. Retain query handles,
         # but drop the previous step's cached tensors before reading impulses.
-        self.invalidate()
+        self.invalidate(_shared_step=True)
         world_impulses = (
             self._read_gpu_net_world_impulses()
             if self.scene.gpu_sim_enabled
@@ -592,6 +874,8 @@ class TactileQueryManager:
         return bodies
 
     def _cpu_contacts(self) -> list[Any]:
+        if self._scene_cpu_cache is not None:
+            return self._scene_cpu_cache.get_contacts(self.scene)
         if self._cached_cpu_contacts is None:
             self._cached_cpu_contacts = list(self.scene.px.get_contacts())
         return self._cached_cpu_contacts
@@ -788,6 +1072,7 @@ class TactileQueryManager:
         parent_world_impulses: torch.Tensor,
         contact_env_indices: torch.Tensor,
         contact_parent_indices: torch.Tensor,
+        record_diagnostics: bool = True,
     ) -> TaxelImpulseDistribution:
         """Map one CPU physics step's tactile points in a single tensor pass.
 
@@ -857,7 +1142,7 @@ class TactileQueryManager:
             contact_weights=weights,
             covered_contact_mask=covered,
         )
-        if self._contact_diagnostics_enabled:
+        if record_diagnostics and self._contact_diagnostics_enabled:
             self._record_contact_mapping_diagnostics(
                 contact_positions=contact_positions,
                 parent_world_impulses=parent_world_impulses,
@@ -1190,11 +1475,23 @@ class TactileQueryManager:
     ]:
         if not target_groups:
             raise ValueError("At least one tactile target group is required.")
+        materialized = tuple(
+            (group_name, tuple(group_targets))
+            for group_name, group_targets in target_groups
+        )
+        cache_key = tuple(
+            (group_name, tuple(id(target) for target in group_targets))
+            for group_name, group_targets in materialized
+        )
+        cached = self._cpu_target_group_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         names: set[str] = set()
         targets: list[Any] = []
         slices: list[tuple[str, slice]] = []
         signature_parts: list[object] = []
-        for group_name, group_targets in target_groups:
+        for group_name, normalized_targets in materialized:
             if not group_name or group_name in names:
                 raise ValueError(
                     f"Tactile target group names must be unique and non-empty, "
@@ -1202,7 +1499,6 @@ class TactileQueryManager:
                 )
             names.add(group_name)
             target_start = len(targets)
-            normalized_targets = tuple(group_targets)
             if not normalized_targets:
                 raise ValueError(
                     f"Tactile target group {group_name!r} must not be empty."
@@ -1215,11 +1511,13 @@ class TactileQueryManager:
                 signature_parts.append(
                     tuple(id(body) for body in bodies)
                 )
-        return (
+        result = (
             tuple(targets),
             tuple(slices),
             tuple(signature_parts),
         )
+        self._cpu_target_group_cache[cache_key] = result
+        return result
 
     def prepare_cpu_object_query(
         self,
@@ -1249,6 +1547,7 @@ class TactileQueryManager:
             return
 
         target_entities: dict[Any, tuple[int, int]] = {}
+        target_bodies: dict[Any, tuple[int, int]] = {}
         for target_index, target in enumerate(targets):
             for env_index, body in enumerate(self._validated_bodies(target)):
                 entity = body.entity
@@ -1258,15 +1557,19 @@ class TactileQueryManager:
                         "object query."
                     )
                 target_entities[entity] = (env_index, target_index)
+                target_bodies[body] = (env_index, target_index)
         self._cpu_object_queries[signature] = _CpuObjectQuery(
             target_count=len(targets),
             target_group_slices=target_group_slices,
             target_entities=target_entities,
+            target_bodies=target_bodies,
         )
-        if self._cpu_contact_frame_populated:
+        self._cpu_object_target_bodies.update(target_bodies.keys())
+        if self._cpu_contact_frame_populated or self._cpu_object_frame_populated:
             # A late registration remains correct, but callers should prepare all
             # queries after scene load to retain the one-traversal invariant.
             self._cpu_contact_frame_populated = False
+            self._cpu_object_frame_populated = False
 
     @staticmethod
     def _pair_query_signature(
@@ -1303,6 +1606,7 @@ class TactileQueryManager:
             return
 
         first_entities: dict[Any, tuple[int, int]] = {}
+        first_bodies: dict[Any, tuple[int, int]] = {}
         for link_index, link in enumerate(first_links):
             for env_index, body in enumerate(self._validated_bodies(link)):
                 entity = body.entity
@@ -1312,7 +1616,9 @@ class TactileQueryManager:
                         "pair-query group."
                     )
                 first_entities[entity] = (env_index, link_index)
+                first_bodies[body] = (env_index, link_index)
         second_entities: dict[Any, tuple[int, int]] = {}
+        second_bodies: dict[Any, tuple[int, int]] = {}
         for link_index, link in enumerate(second_links):
             for env_index, body in enumerate(self._validated_bodies(link)):
                 entity = body.entity
@@ -1322,6 +1628,7 @@ class TactileQueryManager:
                         "pair-query group."
                     )
                 second_entities[entity] = (env_index, link_index)
+                second_bodies[body] = (env_index, link_index)
         self._cpu_pair_queries[signature] = _CpuPairQuery(
             first_count=len(first_links),
             second_count=len(second_links),
@@ -1340,6 +1647,20 @@ class TactileQueryManager:
                 self._cpu_pair_routes.setdefault(
                     (second_entity, first_entity), []
                 ).append(reverse)
+        for first_body, (first_env, first_link) in first_bodies.items():
+            for second_body, (second_env, second_link) in second_bodies.items():
+                if first_env != second_env:
+                    continue
+                forward = (signature, first_env, first_link, second_link, 1.0)
+                reverse = (signature, first_env, first_link, second_link, -1.0)
+                self._cpu_pair_body_routes.setdefault(
+                    (first_body, second_body), []
+                ).append(forward)
+                self._cpu_pair_body_routes.setdefault(
+                    (second_body, first_body), []
+                ).append(reverse)
+        if self._scene_cpu_cache is not None:
+            self._scene_cpu_cache.mark_routes_dirty()
         if self._cpu_contact_frame_populated or self._cpu_pair_frame_populated:
             self._cpu_contact_frame_populated = False
             self._cpu_pair_frame_populated = False
@@ -1363,13 +1684,11 @@ class TactileQueryManager:
                 ),
                 dtype=np.float32,
             )
-        for contact in self._cpu_contacts():
-            body0_entity = contact.bodies[0].entity
-            body1_entity = contact.bodies[1].entity
-            routes = self._cpu_pair_routes.get(
-                (body0_entity, body1_entity), ()
-            )
-            for signature, env_index, first_link, second_link, direction in routes:
+        if self._scene_cpu_cache is not None:
+            self._scene_cpu_cache.ensure_scanned(self.scene, id(self))
+            for contact, signature, env_index, first_link, second_link, direction in (
+                self._scene_pair_hits
+            ):
                 query = self._cpu_pair_queries[signature]
                 assert query.pair_impulses is not None
                 query.pair_impulses[
@@ -1377,6 +1696,21 @@ class TactileQueryManager:
                     first_link,
                     second_link,
                 ] += direction * self._contact_impulse(contact)
+        else:
+            for contact in self._cpu_contacts():
+                body0_entity = contact.bodies[0].entity
+                body1_entity = contact.bodies[1].entity
+                routes = self._cpu_pair_routes.get(
+                    (body0_entity, body1_entity), ()
+                )
+                for signature, env_index, first_link, second_link, direction in routes:
+                    query = self._cpu_pair_queries[signature]
+                    assert query.pair_impulses is not None
+                    query.pair_impulses[
+                        env_index,
+                        first_link,
+                        second_link,
+                    ] += direction * self._contact_impulse(contact)
         self._cpu_pair_frame_populated = True
 
     def _prepare_gpu_pairwise_contact_query(
@@ -1449,6 +1783,193 @@ class TactileQueryManager:
         )
         return CpuPairwiseContactQueryHandle(signature=signature)
 
+    def _extract_tactile_hit_arrays(
+        self,
+        hits: Sequence[tuple[Any, int, int, Any, float]],
+    ) -> tuple[
+        list[np.ndarray],
+        list[np.ndarray],
+        list[np.ndarray],
+        list[np.ndarray],
+        list[Any],
+    ]:
+        tactile_positions: list[np.ndarray] = []
+        tactile_impulses: list[np.ndarray] = []
+        tactile_env_indices: list[np.ndarray] = []
+        tactile_parent_indices: list[np.ndarray] = []
+        tactile_other_bodies: list[Any] = []
+        for contact, env_index, parent_index, other_body, direction in hits:
+            points = contact.points
+            if not points:
+                continue
+            point_count = len(points)
+            tactile_positions.append(
+                np.asarray(
+                    [point.position for point in points], dtype=np.float32
+                )
+            )
+            tactile_impulses.append(
+                direction
+                * np.asarray(
+                    [point.impulse for point in points],
+                    dtype=np.float32,
+                )
+            )
+            tactile_env_indices.append(
+                np.full((point_count,), env_index, dtype=np.int64)
+            )
+            tactile_parent_indices.append(
+                np.full((point_count,), parent_index, dtype=np.int64)
+            )
+            tactile_other_bodies.extend((other_body,) * point_count)
+        return (
+            tactile_positions,
+            tactile_impulses,
+            tactile_env_indices,
+            tactile_parent_indices,
+            tactile_other_bodies,
+        )
+
+    def _accumulate_object_queries_from_points(
+        self,
+        *,
+        env_indices_array: np.ndarray,
+        other_bodies: Sequence[Any],
+        per_point_impulses: np.ndarray,
+        use_entities: bool = False,
+    ) -> None:
+        for query in self._cpu_object_queries.values():
+            lookup = (
+                query.target_entities if use_entities else query.target_bodies
+            )
+            matched_point_indices: list[int] = []
+            matched_env_indices: list[int] = []
+            matched_target_indices: list[int] = []
+            for point_index, (env_index, other_key) in enumerate(
+                zip(
+                    env_indices_array,
+                    other_bodies,
+                    strict=True,
+                )
+            ):
+                target = lookup.get(other_key)
+                if target is None or target[0] != int(env_index):
+                    continue
+                matched_point_indices.append(point_index)
+                matched_env_indices.append(int(env_index))
+                matched_target_indices.append(target[1])
+            if not matched_point_indices:
+                continue
+            if query.world_impulses is None:
+                query.world_impulses = np.zeros(
+                    (
+                        self.num_envs,
+                        self.num_taxels,
+                        query.target_count,
+                        3,
+                    ),
+                    dtype=np.float32,
+                )
+            np.add.at(
+                query.world_impulses,
+                (
+                    np.asarray(matched_env_indices, dtype=np.int64),
+                    slice(None),
+                    np.asarray(matched_target_indices, dtype=np.int64),
+                    slice(None),
+                ),
+                per_point_impulses[
+                    np.asarray(matched_point_indices, dtype=np.int64)
+                ],
+            )
+
+    def _populate_cpu_object_frame(self) -> None:
+        """Populate registered CPU object queries using only target contacts.
+
+        When policy tactile observations are disabled, task evaluators still
+        query hand-to-target object forces. Filtering the shared scene scan
+        to registered target bodies skips taxel projection for unrelated hand
+        contacts (e.g. countertop/table) and leaves ``query.world_impulses``
+        as ``None`` (exact zero) when no target is touched.
+        """
+
+        if self.scene.gpu_sim_enabled:
+            raise RuntimeError(
+                "The CPU contact frame is unavailable in GPU simulation."
+            )
+        if self._cpu_object_frame_populated or self._cpu_contact_frame_populated:
+            return
+        if self._scene_cpu_cache is None:
+            self._populate_cpu_contact_frame()
+            return
+
+        self._scene_cpu_cache.ensure_scanned(self.scene, id(self))
+        for query in self._cpu_object_queries.values():
+            query.world_impulses = None
+
+        target_bodies = self._cpu_object_target_bodies
+        if target_bodies and self._scene_tactile_hits:
+            matched_hits = [
+                hit
+                for hit in self._scene_tactile_hits
+                if hit[3] in target_bodies
+            ]
+            if matched_hits:
+                (
+                    tactile_positions,
+                    tactile_impulses,
+                    tactile_env_indices,
+                    tactile_parent_indices,
+                    tactile_other_bodies,
+                ) = self._extract_tactile_hit_arrays(matched_hits)
+                if tactile_positions:
+                    positions_array = np.concatenate(tactile_positions, axis=0)
+                    impulses_array = np.concatenate(tactile_impulses, axis=0)
+                    env_indices_array = np.concatenate(
+                        tactile_env_indices, axis=0
+                    )
+                    parent_indices_array = np.concatenate(
+                        tactile_parent_indices, axis=0
+                    )
+                    contact_positions = torch.as_tensor(
+                        positions_array,
+                        device=self.scene.device,
+                        dtype=torch.float32,
+                    )
+                    parent_world_impulses = torch.as_tensor(
+                        impulses_array,
+                        device=self.scene.device,
+                        dtype=torch.float32,
+                    )
+                    contact_env_indices = torch.as_tensor(
+                        env_indices_array,
+                        device=self.scene.device,
+                        dtype=torch.int64,
+                    )
+                    contact_parent_indices = torch.as_tensor(
+                        parent_indices_array,
+                        device=self.scene.device,
+                        dtype=torch.int64,
+                    )
+                    distribution = self._distribute_cpu_contact_point_batch(
+                        contact_positions=contact_positions,
+                        parent_world_impulses=parent_world_impulses,
+                        contact_env_indices=contact_env_indices,
+                        contact_parent_indices=contact_parent_indices,
+                        record_diagnostics=False,
+                    )
+                    per_point_impulses = (
+                        distribution.contact_weights[..., None]
+                        * parent_world_impulses[:, None, :]
+                    ).detach().cpu().numpy()
+                    self._accumulate_object_queries_from_points(
+                        env_indices_array=env_indices_array,
+                        other_bodies=tactile_other_bodies,
+                        per_point_impulses=per_point_impulses,
+                        use_entities=False,
+                    )
+        self._cpu_object_frame_populated = True
+
     def _populate_cpu_contact_frame(self) -> None:
         """Aggregate every registered CPU contact consumer in one list pass."""
 
@@ -1468,17 +1989,10 @@ class TactileQueryManager:
             (self.num_envs, self.num_taxels, 3),
             dtype=np.float32,
         )
-        for query in self._cpu_object_queries.values():
-            # [B, N, M, 3].
-            query.world_impulses = np.zeros(
-                (
-                    self.num_envs,
-                    self.num_taxels,
-                    query.target_count,
-                    3,
-                ),
-                dtype=np.float32,
-            )
+        populate_object_queries = not self._cpu_object_frame_populated
+        if populate_object_queries:
+            for query in self._cpu_object_queries.values():
+                query.world_impulses = None
         populate_pair_queries = not self._cpu_pair_frame_populated
         if populate_pair_queries:
             for query in self._cpu_pair_queries.values():
@@ -1497,58 +2011,27 @@ class TactileQueryManager:
         # consumers share this traversal only when they have not already used
         # the cheaper pair-only path. Scene contacts unrelated to tactile
         # parents never enter the 123/246-taxel mapping path.
-        tactile_positions: list[np.ndarray] = []
-        tactile_impulses: list[np.ndarray] = []
-        tactile_env_indices: list[np.ndarray] = []
-        tactile_parent_indices: list[np.ndarray] = []
-        tactile_other_entities: list[Any] = []
-
-        fetch_started_s = time.perf_counter()
-        contacts = self._cpu_contacts()
-        fetch_elapsed_s = time.perf_counter() - fetch_started_s
-        for contact in contacts:
-            body0_entity = contact.bodies[0].entity
-            body1_entity = contact.bodies[1].entity
-            body0_parent = self._parent_entities.get(body0_entity)
-            body1_parent = self._parent_entities.get(body1_entity)
-
-            parent_contact: tuple[int, int, Any, float] | None = None
-            if body0_parent is not None and body1_entity not in self._robot_entities:
-                parent_contact = (*body0_parent, body1_entity, 1.0)
-            elif (
-                body1_parent is not None
-                and body0_entity not in self._robot_entities
-            ):
-                parent_contact = (*body1_parent, body0_entity, -1.0)
-
-            if parent_contact is not None and contact.points:
-                env_index, parent_index, other_entity, direction = parent_contact
-                point_count = len(contact.points)
-                tactile_positions.append(
-                    np.asarray(
-                        [point.position for point in contact.points], dtype=np.float32
-                    )
-                )
-                tactile_impulses.append(
-                    direction
-                    * np.asarray(
-                        [point.impulse for point in contact.points],
-                        dtype=np.float32,
-                    )
-                )
-                tactile_env_indices.append(
-                    np.full((point_count,), env_index, dtype=np.int64)
-                )
-                tactile_parent_indices.append(
-                    np.full((point_count,), parent_index, dtype=np.int64)
-                )
-                tactile_other_entities.extend((other_entity,) * point_count)
-
+        use_entities = self._scene_cpu_cache is None
+        if self._scene_cpu_cache is not None:
+            contacts, fetch_elapsed_s = self._scene_cpu_cache.ensure_scanned(
+                self.scene, id(self)
+            )
+            (
+                tactile_positions,
+                tactile_impulses,
+                tactile_env_indices,
+                tactile_parent_indices,
+                tactile_other_keys,
+            ) = self._extract_tactile_hit_arrays(self._scene_tactile_hits)
             if populate_pair_queries:
-                routes = self._cpu_pair_routes.get(
-                    (body0_entity, body1_entity), ()
-                )
-                for signature, env_index, first_link, second_link, direction in routes:
+                for (
+                    contact,
+                    signature,
+                    env_index,
+                    first_link,
+                    second_link,
+                    direction,
+                ) in self._scene_pair_hits:
                     query = self._cpu_pair_queries[signature]
                     assert query.pair_impulses is not None
                     query.pair_impulses[
@@ -1556,6 +2039,77 @@ class TactileQueryManager:
                         first_link,
                         second_link,
                     ] += direction * self._contact_impulse(contact)
+        else:
+            tactile_positions = []
+            tactile_impulses = []
+            tactile_env_indices = []
+            tactile_parent_indices = []
+            tactile_other_keys = []
+            fetch_started_s = time.perf_counter()
+            contacts = self._cpu_contacts()
+            fetch_elapsed_s = time.perf_counter() - fetch_started_s
+            for contact in contacts:
+                body0_entity = contact.bodies[0].entity
+                body1_entity = contact.bodies[1].entity
+                body0_parent = self._parent_entities.get(body0_entity)
+                body1_parent = self._parent_entities.get(body1_entity)
+
+                parent_contact: tuple[int, int, Any, float] | None = None
+                if (
+                    body0_parent is not None
+                    and body1_entity not in self._robot_entities
+                ):
+                    parent_contact = (*body0_parent, body1_entity, 1.0)
+                elif (
+                    body1_parent is not None
+                    and body0_entity not in self._robot_entities
+                ):
+                    parent_contact = (*body1_parent, body0_entity, -1.0)
+
+                if parent_contact is not None and contact.points:
+                    env_index, parent_index, other_entity, direction = (
+                        parent_contact
+                    )
+                    point_count = len(contact.points)
+                    tactile_positions.append(
+                        np.asarray(
+                            [point.position for point in contact.points],
+                            dtype=np.float32,
+                        )
+                    )
+                    tactile_impulses.append(
+                        direction
+                        * np.asarray(
+                            [point.impulse for point in contact.points],
+                            dtype=np.float32,
+                        )
+                    )
+                    tactile_env_indices.append(
+                        np.full((point_count,), env_index, dtype=np.int64)
+                    )
+                    tactile_parent_indices.append(
+                        np.full((point_count,), parent_index, dtype=np.int64)
+                    )
+                    tactile_other_keys.extend((other_entity,) * point_count)
+
+                if populate_pair_queries and self._cpu_pair_routes:
+                    routes = self._cpu_pair_routes.get(
+                        (body0_entity, body1_entity), ()
+                    )
+                    for (
+                        signature,
+                        env_index,
+                        first_link,
+                        second_link,
+                        direction,
+                    ) in routes:
+                        query = self._cpu_pair_queries[signature]
+                        assert query.pair_impulses is not None
+                        query.pair_impulses[
+                            env_index,
+                            first_link,
+                            second_link,
+                        ] += direction * self._contact_impulse(contact)
 
         tactile_point_count = 0
         mapping_elapsed_s = 0.0
@@ -1605,43 +2159,18 @@ class TactileQueryManager:
                 env_indices_array,
                 per_point_impulses,
             )
-
-            for query in self._cpu_object_queries.values():
-                matched_point_indices: list[int] = []
-                matched_env_indices: list[int] = []
-                matched_target_indices: list[int] = []
-                for point_index, (env_index, other_entity) in enumerate(
-                    zip(
-                        env_indices_array,
-                        tactile_other_entities,
-                        strict=True,
-                    )
-                ):
-                    target = query.target_entities.get(other_entity)
-                    if target is None or target[0] != int(env_index):
-                        continue
-                    matched_point_indices.append(point_index)
-                    matched_env_indices.append(int(env_index))
-                    matched_target_indices.append(target[1])
-                if not matched_point_indices:
-                    continue
-                assert query.world_impulses is not None
-                np.add.at(
-                    query.world_impulses,
-                    (
-                        np.asarray(matched_env_indices, dtype=np.int64),
-                        slice(None),
-                        np.asarray(matched_target_indices, dtype=np.int64),
-                        slice(None),
-                    ),
-                    per_point_impulses[
-                        np.asarray(matched_point_indices, dtype=np.int64)
-                    ],
+            if populate_object_queries:
+                self._accumulate_object_queries_from_points(
+                    env_indices_array=env_indices_array,
+                    other_bodies=tactile_other_keys,
+                    per_point_impulses=per_point_impulses,
+                    use_entities=use_entities,
                 )
             tactile_point_count = int(positions_array.shape[0])
             mapping_elapsed_s = time.perf_counter() - mapping_started_s
 
         self._cpu_contact_frame_populated = True
+        self._cpu_object_frame_populated = True
         self._cpu_pair_frame_populated = True
         profile = self._cpu_control_profile
         if profile:
@@ -1855,11 +2384,12 @@ class TactileQueryManager:
         self,
         *,
         signature: tuple[object, ...],
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | None:
         query = self._cpu_object_queries[signature]
-        self._populate_cpu_contact_frame()
+        self._populate_cpu_object_frame()
         world_impulses = query.world_impulses
-        assert world_impulses is not None
+        if world_impulses is None:
+            return None
         return torch.as_tensor(
             world_impulses,
             device=self.scene.device,
@@ -1894,6 +2424,17 @@ class TactileQueryManager:
             if self.scene.gpu_sim_enabled
             else self._cpu_object_world_forces(signature=signature)
         )
+        if target_world_forces is None:
+            result = {
+                group_name: torch.zeros(
+                    (self.num_envs, self.num_taxels, 3),
+                    device=self.scene.device,
+                    dtype=torch.float32,
+                )
+                for group_name, _ in target_group_slices
+            }
+            self._cached_object_world_forces[signature] = result
+            return result
         expected_shape = (
             self.num_envs,
             self.num_taxels,
@@ -1906,7 +2447,7 @@ class TactileQueryManager:
                 f"{tuple(target_world_forces.shape)}."
             )
 
-        result: dict[str, torch.Tensor] = {}
+        result = {}
         for group_name, target_slice in target_group_slices:
             # [B, N, M_group, 3] -> [B, N, 3].
             result[group_name] = target_world_forces[
