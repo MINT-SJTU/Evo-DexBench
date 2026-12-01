@@ -22,12 +22,12 @@ contains:
 Each episode activates at most one generalization axis. Scheduling is
 deterministic and independent of worker completion order.
 
-CPU workers build their scenes one at a time and then return the memory freed
-by the scene loader to the system. Building a scene briefly needs much more
-memory than the built scene keeps: on one 128-core host a standard run of
-`m04_v1` peaked at 13 GiB and of `m01_v1` at 27 GiB, and both settled at about
-6 GiB. Plan host memory for that peak. Build order does not affect simulation
-results.
+CPU workers build their scenes one at a time, cap glibc malloc arenas per
+worker (`malloc_arena_max=4` by default on Linux unless `MALLOC_ARENA_MAX` is
+set in the environment), and return freed heap memory to the system after each
+build. With four workers, a standard RGB run peaks at roughly 6–8 GiB of host
+memory (`m01_v1` `studio` ~6–7 GiB, `m04_v1` `kitchen` ~8 GiB) and settles at
+~5–6 GiB; neither build order nor the arena cap affects simulation results.
 
 Start the policy server in its own environment, then run the simulator client:
 

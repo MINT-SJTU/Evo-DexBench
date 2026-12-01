@@ -70,6 +70,68 @@ def _build_slot(slots: tuple[str, int] | None) -> Iterator[None]:
             handle.close()
 
 
+_GLIBC_M_ARENA_MAX = -8
+_DEFAULT_MALLOC_ARENA_MAX = 4
+
+
+def _limit_malloc_arenas(max_arenas: int | None) -> None:
+    """Cap glibc malloc arenas before SAPIEN spawns its scene-loader threads.
+
+    On first RGB render, SAPIEN's ``SVModel::loadAsync`` spawns thousands of
+    short-lived threads. With glibc's default arena limit (``8 * nproc``),
+    hundreds of 64 MiB non-main arenas are created and each retains 16-32 MiB
+    of freed buffers during the build, inflating a single ``studio`` scene
+    load to 15-22 GiB and leaving fragmented arenas pinned even after
+    ``malloc_trim(0)``. Setting ``M_ARENA_MAX`` before the first non-main
+    arena is allocated prevents that arena explosion without affecting
+    simulation results.
+    """
+
+    if not sys.platform.startswith("linux") or max_arenas is None or max_arenas <= 0:
+        return
+    try:
+        mallopt = ctypes.CDLL(None).mallopt
+    except (AttributeError, OSError):
+        return
+    mallopt.argtypes = (ctypes.c_int, ctypes.c_int)
+    mallopt.restype = ctypes.c_int
+    mallopt(_GLIBC_M_ARENA_MAX, int(max_arenas))
+
+
+@contextmanager
+def _worker_malloc_arena_env(
+    max_arenas: int | None,
+    *,
+    context: str,
+) -> Iterator[None]:
+    """Pass ``MALLOC_ARENA_MAX`` into newly exec'd ``forkserver``/``spawn`` workers.
+
+    glibc caches its arena limit once the first non-main arena is created in
+    a process. Propagating ``MALLOC_ARENA_MAX`` at process startup applies the
+    cap before any helper thread can allocate, while restoring the parent
+    environment afterwards. ``fork`` workers rely on ``_limit_malloc_arenas``
+    directly so the parent's environment is untouched.
+    """
+
+    if (
+        not sys.platform.startswith("linux")
+        or max_arenas is None
+        or context == "fork"
+        or os.environ.get("MALLOC_ARENA_MAX")
+    ):
+        yield
+        return
+    previous = os.environ.get("MALLOC_ARENA_MAX")
+    os.environ["MALLOC_ARENA_MAX"] = str(max_arenas)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("MALLOC_ARENA_MAX", None)
+        else:
+            os.environ["MALLOC_ARENA_MAX"] = previous
+
+
 def _release_free_heap() -> None:
     """Return freed heap memory to the OS after a scene build (glibc only).
 
@@ -347,12 +409,14 @@ class ReconfigurableCPUSemanticEnv(gym.Env):
         slot_index: int,
         action_bounds_policy: str,
         build_slots: tuple[str, int] | None = None,
+        malloc_arena_max: int | None = None,
     ) -> None:
         self.task_id = task_id
         self.slot_index = slot_index
         self.action_bounds_policy = action_bounds_policy
         self.build_slots = build_slots
         self._env_kwargs = dict(env_kwargs)
+        _limit_malloc_arenas(malloc_arena_max)
         with _build_slot(build_slots):
             self._env = _build_cpu_semantic_env(
                 task_id,
@@ -512,6 +576,7 @@ class CPUEnvFactory:
     parent_pid: int | None = None
     slot_index: int = 0
     build_slots: tuple[str, int] | None = None
+    malloc_arena_max: int | None = None
 
     def __call__(self) -> gym.Env:
         # AsyncVectorEnv constructs one dummy environment in the parent solely
@@ -529,9 +594,11 @@ class CPUEnvFactory:
                 metadata=self.parent_metadata or {},
             )
 
-        # Limit only tensor-library helper pools.  PhysX scene worker settings
-        # stay untouched so CPU evaluation uses the collection-time physics.
+        # Limit only allocator arenas and tensor-library helper pools. PhysX
+        # scene worker settings stay untouched so CPU evaluation uses the
+        # collection-time physics.
         if self.parent_pid != os.getpid():
+            _limit_malloc_arenas(self.malloc_arena_max)
             os.environ.setdefault("OMP_NUM_THREADS", "1")
             os.environ.setdefault("MKL_NUM_THREADS", "1")
             try:
@@ -547,6 +614,7 @@ class CPUEnvFactory:
             slot_index=self.slot_index,
             action_bounds_policy=self.action_bounds_policy,
             build_slots=self.build_slots,
+            malloc_arena_max=self.malloc_arena_max,
         )
 
 
@@ -634,6 +702,7 @@ def _factory_with_parent_spaces(
         parent_pid=os.getpid(),
         slot_index=factory.slot_index,
         build_slots=factory.build_slots,
+        malloc_arena_max=factory.malloc_arena_max,
     )
 
 
@@ -761,6 +830,7 @@ class CPUParallelEnv:
         worker_timeout: float | None = 300.0,
         concurrent_builds: int | None = 1,
         build_lock_dir: str | os.PathLike[str] | None = None,
+        malloc_arena_max: int | None = _DEFAULT_MALLOC_ARENA_MAX,
     ) -> None:
         """Start ``num_envs`` worker processes.
 
@@ -768,7 +838,9 @@ class CPUParallelEnv:
         (``None`` lets all of them build together). ``build_lock_dir`` shares
         that limit with other ``CPUParallelEnv`` instances using the same
         directory, e.g. several evaluations on one host; by default each
-        instance uses a private directory.
+        instance uses a private directory. ``malloc_arena_max`` caps glibc
+        malloc arenas per worker on Linux unless ``MALLOC_ARENA_MAX`` is
+        already set in the environment (``None`` restores glibc's default).
         """
 
         if num_envs <= 0:
@@ -777,6 +849,11 @@ class CPUParallelEnv:
             raise ValueError("worker_timeout must be positive or None.")
         if concurrent_builds is not None and concurrent_builds <= 0:
             raise ValueError("concurrent_builds must be positive or None.")
+        if malloc_arena_max is not None and malloc_arena_max <= 0:
+            raise ValueError("malloc_arena_max must be positive or None.")
+        effective_malloc_arena_max = (
+            None if os.environ.get("MALLOC_ARENA_MAX") else malloc_arena_max
+        )
         build_slots: tuple[str, int] | None = None
         self._remove_lock_dir: Callable[[], Any] | None = None
         if concurrent_builds is not None:
@@ -797,28 +874,10 @@ class CPUParallelEnv:
             dict(env_kwargs),
             action_bounds_policy,
             build_slots=build_slots,
+            malloc_arena_max=effective_malloc_arena_max,
         )
         has_disabled_autoreset = (
             "autoreset_mode" in inspect.signature(AsyncVectorEnv).parameters
-        )
-        base_factory = _factory_with_parent_spaces(
-            base_factory,
-            context=context,
-            timeout=startup_timeout,
-        )
-        factories = tuple(
-            CPUEnvFactory(
-                task_id=base_factory.task_id,
-                env_kwargs=dict(base_factory.env_kwargs),
-                action_bounds_policy=base_factory.action_bounds_policy,
-                parent_observation_space=base_factory.parent_observation_space,
-                parent_action_space=base_factory.parent_action_space,
-                parent_metadata=base_factory.parent_metadata,
-                parent_pid=base_factory.parent_pid,
-                slot_index=slot_index,
-                build_slots=build_slots,
-            )
-            for slot_index in range(num_envs)
         )
         self.num_envs = num_envs
         self.worker_timeout = worker_timeout
@@ -835,7 +894,28 @@ class CPUParallelEnv:
             from gymnasium.vector import AutoresetMode
 
             vector_kwargs["autoreset_mode"] = AutoresetMode.DISABLED
-        self._env = AsyncVectorEnv(factories, **vector_kwargs)
+        with _worker_malloc_arena_env(effective_malloc_arena_max, context=context):
+            base_factory = _factory_with_parent_spaces(
+                base_factory,
+                context=context,
+                timeout=startup_timeout,
+            )
+            factories = tuple(
+                CPUEnvFactory(
+                    task_id=base_factory.task_id,
+                    env_kwargs=dict(base_factory.env_kwargs),
+                    action_bounds_policy=base_factory.action_bounds_policy,
+                    parent_observation_space=base_factory.parent_observation_space,
+                    parent_action_space=base_factory.parent_action_space,
+                    parent_metadata=base_factory.parent_metadata,
+                    parent_pid=base_factory.parent_pid,
+                    slot_index=slot_index,
+                    build_slots=build_slots,
+                    malloc_arena_max=base_factory.malloc_arena_max,
+                )
+                for slot_index in range(num_envs)
+            )
+            self._env = AsyncVectorEnv(factories, **vector_kwargs)
 
     def reset(
         self,
