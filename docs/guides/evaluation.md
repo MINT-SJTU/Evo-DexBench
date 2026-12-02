@@ -97,3 +97,36 @@ four uses of each fixed generalization seed within every generalized condition,
 the task YAML horizon, and
 `standard_protocol=true`. See the [task catalog](../task-catalog.md) for public
 instructions and stage definitions.
+
+## Centralized rendering (`--render-mode central`)
+
+In the default `native` mode, each CPU worker process inside `CPUParallelEnv`
+creates its own CUDA context, Vulkan device, and full copy of scene GPU meshes
+and textures (~2.9–3.7 GiB VRAM per env, ~12–15 GiB for a 4-env wave). Passing
+`--render-mode central` moves SAPIEN Vulkan rendering into a shared render
+service while keeping all CPU physics and task evaluation unchanged:
+
+```bash
+dexbench evaluate \
+  --policy kinedex --task-id m04_v1 \
+  --control-mode arm_pd_ee_delta_pose_hand_pd_joint_pos \
+  --obs-mode rgb \
+  --render-mode central \
+  --policy-kwargs '{"host":"127.0.0.1","port":8400,"embodiment":"single","execute_steps":8}' \
+  --log results/kinedex_m04_central.jsonl
+```
+
+To share one render service across multiple concurrent `dexbench evaluate`
+processes on the same GPU (deduplicating static scenes across both slots and
+processes by `scene_digest`):
+
+```bash
+python -m dex_benchmark.evaluation.central_render --socket /tmp/evodex-render.sock &
+dexbench evaluate --render-service /tmp/evodex-render.sock --policy ... --task-id m04_v1
+```
+
+Centralized rendering runs CPU physics workers with `CUDA_VISIBLE_DEVICES=""`
+(`0 MiB` GPU VRAM and ~65% lower worker host RAM), uses POSIX shared memory for
+RGB readback without Vulkan-CUDA interop, produces bit-identical RGB frames
+(`0`-byte pixel diff against native rendering), and preserves
+`standard_protocol=true`.

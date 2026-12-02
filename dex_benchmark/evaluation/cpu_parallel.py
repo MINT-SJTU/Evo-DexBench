@@ -149,6 +149,44 @@ def _release_free_heap() -> None:
     trim(0)
 
 
+@contextmanager
+def _worker_central_render_env(
+    render_service: str | None,
+    *,
+    context: str,
+) -> Iterator[None]:
+    """Route newly spawned env workers to a central render service with 0 MiB VRAM.
+
+    Sets ``EVODEX_RENDER_SERVICE`` and ``CUDA_VISIBLE_DEVICES=""`` only while
+    spawning worker processes (plus ``forkserver`` preload when applicable), then
+    restores the parent environment so an in-process CUDA policy in the parent
+    still sees the real GPU.
+    """
+
+    if not render_service:
+        yield
+        return
+    prev_service = os.environ.get("EVODEX_RENDER_SERVICE")
+    prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["EVODEX_RENDER_SERVICE"] = render_service
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    if context == "forkserver":
+        mp.get_context("forkserver").set_forkserver_preload(
+            ["dex_benchmark.evaluation.central_render_hook"]
+        )
+    try:
+        yield
+    finally:
+        if prev_service is None:
+            os.environ.pop("EVODEX_RENDER_SERVICE", None)
+        else:
+            os.environ["EVODEX_RENDER_SERVICE"] = prev_service
+        if prev_cuda is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
+
+
 def _semantic_action_space(metadata: Mapping[str, Any]) -> gym.spaces.Dict:
     action_spec = metadata.get("benchmark_action_spec")
     if not isinstance(action_spec, Mapping):
@@ -577,6 +615,7 @@ class CPUEnvFactory:
     slot_index: int = 0
     build_slots: tuple[str, int] | None = None
     malloc_arena_max: int | None = None
+    render_service: str | None = None
 
     def __call__(self) -> gym.Env:
         # AsyncVectorEnv constructs one dummy environment in the parent solely
@@ -599,6 +638,12 @@ class CPUEnvFactory:
         # collection-time physics.
         if self.parent_pid != os.getpid():
             _limit_malloc_arenas(self.malloc_arena_max)
+            if self.render_service:
+                os.environ["EVODEX_RENDER_SERVICE"] = self.render_service
+                os.environ["CUDA_VISIBLE_DEVICES"] = ""
+                from dex_benchmark.evaluation.central_render import install_worker
+
+                install_worker(self.render_service)
             os.environ.setdefault("OMP_NUM_THREADS", "1")
             os.environ.setdefault("MKL_NUM_THREADS", "1")
             try:
@@ -703,6 +748,7 @@ def _factory_with_parent_spaces(
         slot_index=factory.slot_index,
         build_slots=factory.build_slots,
         malloc_arena_max=factory.malloc_arena_max,
+        render_service=factory.render_service,
     )
 
 
@@ -831,6 +877,8 @@ class CPUParallelEnv:
         concurrent_builds: int | None = 1,
         build_lock_dir: str | os.PathLike[str] | None = None,
         malloc_arena_max: int | None = _DEFAULT_MALLOC_ARENA_MAX,
+        render_mode: str = "native",
+        render_service: str | os.PathLike[str] | None = None,
     ) -> None:
         """Start ``num_envs`` worker processes.
 
@@ -841,6 +889,11 @@ class CPUParallelEnv:
         instance uses a private directory. ``malloc_arena_max`` caps glibc
         malloc arenas per worker on Linux unless ``MALLOC_ARENA_MAX`` is
         already set in the environment (``None`` restores glibc's default).
+
+        When ``render_mode="central"``, CPU env workers run without GPU memory
+        and route SAPIEN rendering to a shared Vulkan render service
+        (either an existing socket passed via ``render_service`` or a managed
+        ``CentralRenderService`` subprocess started automatically).
         """
 
         if num_envs <= 0:
@@ -854,6 +907,17 @@ class CPUParallelEnv:
         effective_malloc_arena_max = (
             None if os.environ.get("MALLOC_ARENA_MAX") else malloc_arena_max
         )
+        if render_mode not in {"native", "central"}:
+            raise ValueError(
+                f"render_mode must be 'native' or 'central'; got {render_mode!r}."
+            )
+        if render_service is not None and render_mode != "central":
+            raise ValueError("render_service requires render_mode='central'.")
+        if render_mode == "central" and context == "fork":
+            raise ValueError(
+                "render_mode='central' requires context='forkserver' or 'spawn' "
+                "(fork cannot isolate CUDA_VISIBLE_DEVICES per worker)."
+            )
         build_slots: tuple[str, int] | None = None
         self._remove_lock_dir: Callable[[], Any] | None = None
         if concurrent_builds is not None:
@@ -865,57 +929,89 @@ class CPUParallelEnv:
             else:
                 Path(build_lock_dir).mkdir(parents=True, exist_ok=True)
             build_slots = (os.fspath(build_lock_dir), concurrent_builds)
+
+        self._owned_render_service: Any = None
+        self._close_render_service: Callable[[], Any] | None = None
+        service_address: str | None = None
+
         # A worker may wait for the others' builds before starting its own.
         self._build_wait_factor = (
             1 if concurrent_builds is None else math.ceil(num_envs / concurrent_builds)
         )
-        base_factory = CPUEnvFactory(
-            task_id,
-            dict(env_kwargs),
-            action_bounds_policy,
-            build_slots=build_slots,
-            malloc_arena_max=effective_malloc_arena_max,
-        )
-        has_disabled_autoreset = (
-            "autoreset_mode" in inspect.signature(AsyncVectorEnv).parameters
-        )
-        self.num_envs = num_envs
-        self.worker_timeout = worker_timeout
-        vector_kwargs: dict[str, Any] = {
-            "shared_memory": True,
-            "copy": False,
-            "context": context,
-            # Keep the custom worker on every Gymnasium version: besides
-            # disabling autoreset it can update only the low-dimensional
-            # shared-memory subtree when cameras are intentionally stale.
-            "worker": no_autoreset_worker,
-        }
-        if has_disabled_autoreset:
-            from gymnasium.vector import AutoresetMode
+        try:
+            if render_mode == "central":
+                if render_service is None:
+                    from dex_benchmark.evaluation.central_render import (
+                        CentralRenderService,
+                    )
 
-            vector_kwargs["autoreset_mode"] = AutoresetMode.DISABLED
-        with _worker_malloc_arena_env(effective_malloc_arena_max, context=context):
-            base_factory = _factory_with_parent_spaces(
-                base_factory,
-                context=context,
-                timeout=startup_timeout,
+                    owned = CentralRenderService(
+                        malloc_arena_max=effective_malloc_arena_max
+                    )
+                    self._owned_render_service = owned
+                    self._close_render_service = weakref.finalize(self, owned.close)
+                    service_address = owned.address
+                else:
+                    service_address = os.fspath(render_service)
+
+            base_factory = CPUEnvFactory(
+                task_id,
+                dict(env_kwargs),
+                action_bounds_policy,
+                build_slots=build_slots,
+                malloc_arena_max=effective_malloc_arena_max,
+                render_service=service_address,
             )
-            factories = tuple(
-                CPUEnvFactory(
-                    task_id=base_factory.task_id,
-                    env_kwargs=dict(base_factory.env_kwargs),
-                    action_bounds_policy=base_factory.action_bounds_policy,
-                    parent_observation_space=base_factory.parent_observation_space,
-                    parent_action_space=base_factory.parent_action_space,
-                    parent_metadata=base_factory.parent_metadata,
-                    parent_pid=base_factory.parent_pid,
-                    slot_index=slot_index,
-                    build_slots=build_slots,
-                    malloc_arena_max=base_factory.malloc_arena_max,
+            has_disabled_autoreset = (
+                "autoreset_mode" in inspect.signature(AsyncVectorEnv).parameters
+            )
+            self.num_envs = num_envs
+            self.worker_timeout = worker_timeout
+            vector_kwargs: dict[str, Any] = {
+                "shared_memory": True,
+                "copy": False,
+                "context": context,
+                # Keep the custom worker on every Gymnasium version: besides
+                # disabling autoreset it can update only the low-dimensional
+                # shared-memory subtree when cameras are intentionally stale.
+                "worker": no_autoreset_worker,
+            }
+            if has_disabled_autoreset:
+                from gymnasium.vector import AutoresetMode
+
+                vector_kwargs["autoreset_mode"] = AutoresetMode.DISABLED
+            with (
+                _worker_malloc_arena_env(effective_malloc_arena_max, context=context),
+                _worker_central_render_env(service_address, context=context),
+            ):
+                base_factory = _factory_with_parent_spaces(
+                    base_factory,
+                    context=context,
+                    timeout=startup_timeout,
                 )
-                for slot_index in range(num_envs)
-            )
-            self._env = AsyncVectorEnv(factories, **vector_kwargs)
+                factories = tuple(
+                    CPUEnvFactory(
+                        task_id=base_factory.task_id,
+                        env_kwargs=dict(base_factory.env_kwargs),
+                        action_bounds_policy=base_factory.action_bounds_policy,
+                        parent_observation_space=base_factory.parent_observation_space,
+                        parent_action_space=base_factory.parent_action_space,
+                        parent_metadata=base_factory.parent_metadata,
+                        parent_pid=base_factory.parent_pid,
+                        slot_index=slot_index,
+                        build_slots=build_slots,
+                        malloc_arena_max=base_factory.malloc_arena_max,
+                        render_service=service_address,
+                    )
+                    for slot_index in range(num_envs)
+                )
+                self._env = AsyncVectorEnv(factories, **vector_kwargs)
+        except BaseException:
+            if self._close_render_service is not None:
+                self._close_render_service()
+            if self._remove_lock_dir is not None:
+                self._remove_lock_dir()
+            raise
 
     def reset(
         self,
@@ -1020,6 +1116,8 @@ class CPUParallelEnv:
         try:
             self._env.close(timeout=10)
         finally:
+            if self._close_render_service is not None:
+                self._close_render_service()
             if self._remove_lock_dir is not None:
                 self._remove_lock_dir()
 
